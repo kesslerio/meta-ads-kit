@@ -417,6 +417,60 @@ detect_demo_booked_action_type() {
   ' | head -1
 }
 
+# Helper: strip leading non-JSON status/progress lines before the first { or [.
+extract_social_json() {
+  awk 'found || /^[[:space:]]*[\[{]/ { found=1; print }'
+}
+
+# Helper: render a JSON array (or .data array) as a Unicode box-drawing table.
+# Prints "ERROR: <msg>" on API error objects, returns 1 if empty/unparseable.
+render_json_box_table() {
+  local cols_csv="$1"
+  local sort_mode="${2:-none}"
+  local limit="${3:-25}"
+  local raw="$4"
+  local json_text
+  json_text="$(printf '%s\n' "$raw" | extract_social_json)"
+  [[ -n "$json_text" ]] || return 1
+
+  local err_msg
+  err_msg="$(printf '%s\n' "$json_text" | jq -r 'if (type == "object" and (.error? | type == "object") and (.error.message? | type == "string")) then .error.message else empty end' 2>/dev/null || true)"
+  if [[ -n "$err_msg" ]]; then
+    echo "ERROR: $err_msg"
+    return 0
+  fi
+
+  printf '%s\n' "$json_text" | jq -r --arg cols "$cols_csv" --arg sort_mode "$sort_mode" --argjson limit "$limit" '
+    def rows_of:
+      if type == "array" then .
+      elif (type == "object" and (.data | type == "array")) then .data
+      else []
+      end;
+    def numval($k): ((.[$k] // 0 | tonumber?) // 0);
+    def sort_rows:
+      if $sort_mode == "spend_desc" then sort_by(-(numval("spend")))
+      elif $sort_mode == "fatigue" then sort_by([-(numval("frequency")), (.date_start // "")])
+      else .
+      end;
+    ($cols | split(",")) as $headers
+    | (rows_of | sort_rows | .[0:$limit]) as $rows
+    | if ($rows | length) == 0 then
+        error("empty")
+      else
+        [
+          "┌" + ($headers | map("────────────") | join("┬")) + "┐",
+          "│ " + ($headers | join(" │ ")) + " │",
+          (
+            $rows[] |
+            "├" + ($headers | map("────────────") | join("┼")) + "┤",
+            "│ " + ([ . as $r | $headers[] | (($r[.] // "-") | tostring | gsub("[\\r\\n│]"; " ")) ] | join(" │ ")) + " │"
+          ),
+          "└" + ($headers | map("────────────") | join("┴")) + "┘"
+        ] | .[]
+      end
+  ' 2>/dev/null
+}
+
 # ============================================
 # REPORT: daily-check (The 5 Daily Questions)
 # ============================================
@@ -437,36 +491,59 @@ report_daily_check() {
   # Q2: Which campaigns are active and what's their status?
   echo "② CAMPAIGNS: What's running?"
   echo "---"
-  social --no-banner marketing campaigns $ACCOUNT_ARG --status ACTIVE --table 2>&1 | filter_social_output | head -20 || echo "  No active campaigns found"
+  local campaigns_out
+  campaigns_out="$(social --no-banner marketing campaigns $ACCOUNT_ARG --status ACTIVE --table 2>&1 | filter_social_output || true)"
+  if [[ -n "$campaigns_out" ]]; then
+    printf '%s\n' "$campaigns_out"
+  else
+    echo "  No active campaigns found"
+  fi
   echo ""
 
   # Q3: What are the insights for last 7 days?
   echo "③ PERFORMANCE: Last 7 days"
   echo "---"
-  social --no-banner marketing insights $ACCOUNT_ARG --preset last_7d --level campaign --table 2>&1 | filter_social_output | head -20 || echo "  No insights data"
+  local perf_raw perf_table perf_json
+  perf_raw="$(social --no-banner marketing insights $ACCOUNT_ARG --preset last_7d --level campaign --json --fields "date_start,date_stop,campaign_name,spend,impressions,clicks,ctr,cpc" 2>/dev/null || true)"
+  if perf_table="$(render_json_box_table "date_start,date_stop,campaign_name,spend,impressions,clicks,ctr,cpc" "spend_desc" 25 "$perf_raw")" && [[ -n "$perf_table" ]]; then
+    printf '%s\n' "$perf_table"
+    perf_json="$(printf '%s\n' "$perf_raw" | extract_social_json)"
+    printf '%s\n' "$perf_json" | jq -r '
+      (if type == "array" then . elif (.data | type == "array") then .data else [] end) as $rows
+      | if ($rows | length) > 0 then
+          "\nSummary:\n  Spend: \(([$rows[] | ((.spend // 0 | tonumber?) // 0)] | add * 100 | round) / 100)\n  Impressions: \([$rows[] | ((.impressions // 0 | tonumber?) // 0)] | add | floor)\n  Clicks: \([$rows[] | ((.clicks // 0 | tonumber?) // 0)] | add | floor)"
+        else empty end
+    ' 2>/dev/null || true
+  else
+    echo "  No insights data"
+  fi
   echo ""
 
   # Q4: Ad-level performance (find bleeders and winners)
   echo "④ AD PERFORMANCE: Winners & losers"
   echo "---"
-  local tmpfile="/tmp/meta-ads-insights-$$.json"
-  social --no-banner marketing insights $ACCOUNT_ARG --preset last_7d --level ad --json --fields "ad_name,spend,impressions,clicks,cpc,ctr,actions,cost_per_action_type" 2>/dev/null > "$tmpfile" || true
+  local ad_raw ad_json ad_err
+  ad_raw="$(social --no-banner marketing insights $ACCOUNT_ARG --preset last_7d --level ad --json --fields "ad_name,spend,impressions,clicks,cpc,ctr,actions,cost_per_action_type" 2>/dev/null || true)"
+  ad_json="$(printf '%s\n' "$ad_raw" | extract_social_json)"
 
-  if [[ -s "$tmpfile" ]]; then
-    # Top spenders
-    echo "  Top spending ads (last 7d):"
-    jq -r '
-      if type == "array" then
-        sort_by(-.spend) | .[0:5][] |
-        "  • \(.ad_name // "Unknown") — $\(.spend // 0) spend, \(.ctr // "?")% CTR, $\(.cpc // "?") CPC"
-      elif .data then
-        .data | sort_by(-.spend) | .[0:5][] |
-        "  • \(.ad_name // "Unknown") — $\(.spend // 0) spend, \(.ctr // "?")% CTR, $\(.cpc // "?") CPC"
-      else
-        "  No ad-level data available"
-      end
-    ' "$tmpfile" 2>/dev/null || echo "  Parsing insights..."
-    rm -f "$tmpfile"
+  if [[ -n "$ad_json" ]]; then
+    ad_err="$(printf '%s\n' "$ad_json" | jq -r 'if (type == "object" and (.error? | type == "object") and (.error.message? | type == "string")) then .error.message else empty end' 2>/dev/null || true)"
+    if [[ -n "$ad_err" ]]; then
+      echo "ERROR: $ad_err"
+    else
+      echo "  Top spending ads (last 7d):"
+      printf '%s\n' "$ad_json" | jq -r '
+        (if type == "array" then . elif (type == "object" and (.data | type == "array")) then .data else null end) as $rows
+        | if ($rows == null or ($rows | length) == 0) then
+            "  No ad-level data available"
+          else
+            $rows
+            | sort_by(-((.spend // 0 | tonumber?) // 0))
+            | .[0:5][]
+            | "  • \(.ad_name // "Unknown") — $\(.spend // 0) spend, \(.ctr // "?")% CTR, $\(.cpc // "?") CPC"
+          end
+      ' 2>/dev/null || echo "  Parsing insights..."
+    fi
   else
     echo "  No ad-level insights available"
   fi
@@ -476,7 +553,13 @@ report_daily_check() {
   echo "⑤ CREATIVE: Any fatigue signals?"
   echo "---"
   echo "  Check daily breakdown for CTR decline over time:"
-  social --no-banner marketing insights $ACCOUNT_ARG --preset last_7d --level ad --time-increment 1 --table --fields "ad_name,impressions,ctr,cpc,frequency" 2>&1 | filter_social_output | head -15 || echo "  No daily breakdown available"
+  local fatigue_raw fatigue_table
+  fatigue_raw="$(social --no-banner marketing insights $ACCOUNT_ARG --preset last_7d --level ad --time-increment 1 --json --fields "date_start,date_stop,ad_name,impressions,ctr,cpc,frequency" 2>/dev/null || true)"
+  if fatigue_table="$(render_json_box_table "ad_name,date_start,impressions,ctr,cpc,frequency" "fatigue" 25 "$fatigue_raw")" && [[ -n "$fatigue_table" ]]; then
+    printf '%s\n' "$fatigue_table"
+  else
+    echo "  No daily breakdown available"
+  fi
   echo ""
   echo "  ↑ Watch for: CTR dropping day-over-day, frequency >3, CPC rising"
 }
